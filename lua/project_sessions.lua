@@ -274,7 +274,12 @@ local function scan_projects()
 
     if marker then
       local root, root_marker = find_project_root(directory)
-      roots[root or directory] = root_marker or marker
+      -- These workspace containers have manifests, but their children still need scanning.
+      local project = root or directory
+      if project ~= development_root
+        and project ~= development_root .. "/.operator-state/learning-workspace-local/main-v2" then
+        roots[project] = root_marker or marker
+      end
     end
   end
 
