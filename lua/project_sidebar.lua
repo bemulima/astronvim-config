@@ -3,10 +3,13 @@ local M = {}
 local namespace = vim.api.nvim_create_namespace "project-sidebar"
 local status_by_path = {}
 local render_generation = 0
+local git_status_queue
+local git_status_running = 0
+local git_status_concurrency = 4
 local project_switch_generation = 0
-local sidebar_width = 30
+local sidebar_width = 42
 local selected_path
-local first_project_line = 5
+local first_project_line = 8
 local filter_query = ""
 local filter_input
 
@@ -48,11 +51,56 @@ local function resize_sidebar(delta)
   vim.api.nvim_win_set_width(winid, sidebar_width)
 end
 
+-- Views share the session catalog. Never remove a saved session to hide build output.
+local groups = { "All", "Microservices", "Frontend", "Infrastructure", "Worktree", "Epic", "Other", "Changed", "Generated" }
+local active_group = 1
+local tabs = {}
+local function classify(item)
+  local path = item.path
+  local info = status_by_path[path] or {}
+  local generated = item.marker ~= ".git" or path:match("^/Volumes/ZX10/ulp72%-proof%.")
+    or path:match("^/Volumes/ZX10/Developments/sal76%-")
+    or path:find("/.operator-state/", 1, true)
+    or path:match("/learning%-workspace%-restore%-")
+  local worktree = path:match("/task%-worktrees/") or path:match("/worktrees/")
+    or item.linked_worktree
+  local epic = (info.branch or ""):match("^epic/") or path:match("/task%-worktrees/erl%d+/")
+  local category = 7
+  if path:match("/microservices/infra/") or path:match("/learning%-platform%-infrastructure$")
+    or path:match("/learning%-platform%-verification$") then
+    category = 4
+  elseif path:match("/microservices/") then
+    category = 2
+  elseif path:match("nextjs$") or path:match("/ui/") or path:match("/apps/web$")
+    or path:match("/learning%-platform%-student$") or path:match("/codechuman%-ui%-kit$")
+    or path:match("/learn%-platform%-ui%-ux%-design%-workspace$") then
+    category = 3
+  end
+  if active_group == 8 then return info.status == "!" end
+  if generated then return active_group == 9 end
+  if active_group == 5 then return worktree end
+  if active_group == 6 then return epic end
+  return active_group == 1 or (not worktree and active_group == category)
+end
+
+local function display_name(item)
+  local name = vim.fs.basename(item.path)
+  local parent = vim.fs.basename(vim.fs.dirname(item.path))
+  if item.path:find("/task-worktrees/", 1, true) or item.linked_worktree then
+    return parent .. "/" .. name
+  end
+  if active_group == 9 or active_group == 8 or name == "render-api" or name == "web" then
+    local source = item.path:match("/kidstyle/") and "kidstyle" or parent
+    return name .. "  [" .. source .. "]"
+  end
+  return name
+end
+
 local function label(item)
   local info = status_by_path[item.path] or {}
   local status = info.status or "…"
   local branch = info.branch and string.format("  %s", info.branch) or ""
-  return string.format("  %s %s%s", status, vim.fs.basename(item.path), branch)
+  return string.format("  %s %s%s", status, display_name(item), branch)
 end
 
 local function selected_index(items)
@@ -83,14 +131,15 @@ end
 local function filtered_items()
   local all_items = require("project_sessions").catalog().items
   local query = vim.trim(filter_query):lower()
-  if query == "" then return all_items, #all_items end
+
 
   local tokens = vim.split(query, "%s+", { trimempty = true })
-  local matches = {}
+  local matches, total = {}, 0
   for _, item in ipairs(all_items) do
     local branch = (status_by_path[item.path] or {}).branch or ""
-    local text = (vim.fs.basename(item.path) .. " " .. branch):lower()
-    local matched = true
+    local text = (item.path .. " " .. branch):lower()
+    local matched = classify(item)
+    if matched then total = total + 1 end
     for _, token in ipairs(tokens) do
       if not fuzzy_match(text, token) then
         matched = false
@@ -99,7 +148,7 @@ local function filtered_items()
     end
     if matched then table.insert(matches, item) end
   end
-  return matches, #all_items
+  return matches, total
 end
 
 local function render()
@@ -115,11 +164,20 @@ local function render()
 
   local filter_hint
   if filter_query == "" then
-    filter_hint = "click/j/k: switch (100ms)  [g/]g: changes  /: filter  <Enter>: tree  r: refresh  q: close"
+    filter_hint = "Tab group  / find  p path  r refresh"
   else
     filter_hint = string.format("Filter: %s  %d/%d  <Esc>: clear", filter_query, #items, total)
   end
-  local lines = { "Projects", filter_hint, "· clean  ! changed  ? no Git  branch", "" }
+  local lines = { ("Projects  /  %s  (%d)"):format(groups[active_group], #items), "", "", "",
+    filter_hint, "· clean   ! changed   ? no Git", "" }
+  tabs = {}
+  for i, title in ipairs(groups) do
+    local row = 2 + math.floor((i - 1) / 3)
+    local prefix = lines[row] == "" and "" or "  "
+    local start = #lines[row] + #prefix
+    lines[row] = lines[row] .. prefix .. title
+    tabs[i] = { row = row, start = start, finish = #lines[row] }
+  end
   for _, item in ipairs(items) do
     table.insert(lines, label(item))
   end
@@ -130,8 +188,12 @@ local function render()
   vim.api.nvim_buf_clear_namespace(bufnr, namespace, 0, -1)
   vim.api.nvim_buf_add_highlight(bufnr, namespace, "Title", 0, 0, -1)
   vim.api.nvim_buf_add_highlight(bufnr, namespace, "Comment", 1, 0, -1)
+  for i, tab in ipairs(tabs) do
+    vim.api.nvim_buf_add_highlight(bufnr, namespace, i == active_group and "PmenuSel" or "Directory",
+      tab.row - 1, tab.start, tab.finish)
+  end
   for index, item in ipairs(items) do
-    local line = index + 3
+    local line = index + first_project_line - 2
     local info = status_by_path[item.path] or {}
     local status = info.status
     if item.path == selected_path then
@@ -144,7 +206,7 @@ local function render()
       vim.api.nvim_buf_add_highlight(bufnr, namespace, "NeoTreeGitUntracked", line, 2, 3)
     end
     if info.branch then
-      local branch_start = #string.format("  %s %s", status or "…", vim.fs.basename(item.path)) + 2
+      local branch_start = #string.format("  %s %s", status or "…", display_name(item)) + 2
       vim.api.nvim_buf_add_highlight(bufnr, namespace, "String", line, branch_start, -1)
     end
   end
@@ -166,28 +228,71 @@ local function branch_from_status(output)
   return branch:match("^(.-)%.%.%.") or branch:match("^(.-) %[") or branch
 end
 
-local function refresh_git_status()
-  render_generation = render_generation + 1
-  local generation = render_generation
-  local items = require("project_sessions").catalog().items
-  for _, item in ipairs(items) do
-    vim.system({ "git", "status", "--porcelain=v1", "--branch" }, { cwd = item.path, text = true }, function(result)
-      if generation ~= render_generation then return end
+local function record_git_status(path, result)
+  if result.code == 0 then
+    local output = result.stdout or ""
+    local changes = output:gsub("^[^\n]*\n?", "")
+    status_by_path[path] = {
+      status = changes == "" and "·" or "!",
+      branch = branch_from_status(output),
+    }
+  else
+    status_by_path[path] = { status = "?" }
+  end
+end
+
+local function pump_git_status_queue()
+  local queue = git_status_queue
+  while queue and git_status_running < git_status_concurrency and queue.next <= #queue.items do
+    local item = queue.items[queue.next]
+    queue.next = queue.next + 1
+    git_status_running = git_status_running + 1
+    local ok, err = pcall(vim.system, { "git", "status", "--porcelain=v1", "--branch" }, {
+      cwd = item.path,
+      text = true,
+      timeout = 10000,
+    }, function(result)
       vim.schedule(function()
-        if generation ~= render_generation then return end
-        if result.code == 0 then
-          local changes = result.stdout:gsub("^[^\n]*\n?", "")
-          status_by_path[item.path] = {
-            status = changes == "" and "·" or "!",
-            branch = branch_from_status(result.stdout),
-          }
-        else
-          status_by_path[item.path] = { status = "?" }
+        -- Obsolete jobs still occupy a slot until their pipes have closed.
+        git_status_running = git_status_running - 1
+        if queue.generation == render_generation then
+          record_git_status(item.path, result)
+          render()
         end
-        render()
+        pump_git_status_queue()
       end)
     end)
+    if not ok then
+      git_status_running = git_status_running - 1
+      status_by_path[item.path] = { status = "?" }
+      if not queue.warned then
+        queue.warned = true
+        vim.notify("Project sidebar: cannot start Git: " .. tostring(err), vim.log.levels.WARN)
+      end
+    end
   end
+end
+
+local function refresh_git_status()
+  render_generation = render_generation + 1
+  -- Replace pending work, retaining the shared limit for jobs already running.
+  local repos = {}
+  for _, item in ipairs(require("project_sessions").catalog().items) do
+    if item.marker == ".git" then
+      local marker = vim.uv.fs_stat(item.path .. "/.git")
+      item.linked_worktree = marker and marker.type == "file" or false
+      table.insert(repos, item)
+    else
+      status_by_path[item.path] = { status = "?" }
+    end
+  end
+  git_status_queue = {
+    generation = render_generation,
+    items = repos,
+    next = 1,
+  }
+  pump_git_status_queue()
+  render()
 end
 
 local function selected_item()
@@ -329,6 +434,14 @@ local function open_filter()
   end, { buf = true })
 end
 
+local function switch_group(index)
+  project_switch_generation = project_switch_generation + 1
+  active_group = (index - 1) % #groups + 1
+  filter_query = ""
+  selected_path = vim.t.project_root
+  render()
+end
+
 local function click_project()
   local mouse = vim.fn.getmousepos()
   local winid = mouse.winid
@@ -337,6 +450,13 @@ local function click_project()
   if not vim.b[bufnr].project_sidebar then return end
 
   local items = vim.b[bufnr].project_sidebar_items or {}
+  for i, tab in ipairs(tabs) do
+    if mouse.line == tab.row and mouse.column > tab.start and mouse.column <= tab.finish then
+      vim.api.nvim_set_current_win(winid)
+      switch_group(i)
+      return
+    end
+  end
   if mouse.line < first_project_line or mouse.line > #items + first_project_line - 1 then return end
   vim.api.nvim_set_current_win(winid)
   vim.api.nvim_win_set_cursor(winid, { mouse.line, math.max(mouse.column - 1, 0) })
@@ -403,6 +523,12 @@ function M.focus() focus_projects() end
 
 function M.setup()
   local bufnr = sidebar_buffer()
+  vim.keymap.set("n", "<Tab>", function() switch_group(active_group + 1) end, { buffer = bufnr })
+  vim.keymap.set("n", "<S-Tab>", function() switch_group(active_group - 1) end, { buffer = bufnr })
+  vim.keymap.set("n", "p", function()
+    local item = selected_item()
+    if item then vim.notify(item.path) end
+  end, { buffer = bufnr, desc = "Show full project path" })
   vim.keymap.set("n", "<CR>", function()
     project_switch_generation = project_switch_generation + 1
     open_selected(true)

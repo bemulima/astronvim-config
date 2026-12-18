@@ -1,8 +1,8 @@
 local M = {}
 
--- The catalog is deliberately limited to the external development volume. The
--- session directory remains untouched: it is only a source for a project's
--- most useful saved layout.
+-- Discover development workspaces on the external volume. Generated evidence
+-- roots are excluded from this picker only; opening a path remains unrestricted.
+-- Saved sessions provide layouts and are never rewritten by discovery.
 local catalog_root = "/Volumes/ZX10"
 local scan_max_depth = 8
 local scan_max_directories = 5000
@@ -55,6 +55,7 @@ local ignored_directory_names = {
   "coverage",
   "dist",
   "node_modules",
+  "modcache",
   "Pods",
   "target",
   "vendor",
@@ -71,6 +72,9 @@ local ignored_volume_directory_names = {
   "osmo",
   "photos_from_my_phone",
   "volumes",
+  "DockerData",
+  "platform-backups",
+  ".pnpm-store",
 }
 local ignored_volume_directories = {}
 for _, directory in ipairs(ignored_volume_directory_names) do
@@ -136,14 +140,98 @@ local function find_project_root(path)
   return manifest_root
 end
 
+local development_root = catalog_root .. "/Developments"
+local generated_development_roots = {
+  ["audits"] = true,
+  ["_audit"] = true,
+  [".verification-proofs"] = true,
+  [".remediation-runtime"] = true,
+  [".recovery"] = true,
+  [".alpha01-runtime-cg3nnvnh"] = true,
+  [".alpha02-bfs3cy23"] = true,
+  [".alpha03-88sh_qxw"] = true,
+  [".alpha-gherkin-donyjilw"] = true,
+  [".alpha-gherkin-v2-po9p_y2g"] = true,
+  [".lc03-integration-candidates-20261017-IA1XEi"] = true,
+}
+
+local ignored_project_path_list = {
+  -- CAL-26 isolated source and runtime fixtures are data, not standalone projects.
+  development_root .. "/calendar-26-isolated-runtime/admission",
+  development_root .. "/calendar-26-isolated-runtime/private/cal010-autonomous-20261101",
+  development_root .. "/calendar-26-isolated-runtime/worktrees/nextjs-e2e",
+  development_root .. "/calendar-26-isolated-runtime/course-source-slice/source",
+  development_root .. "/calendar-26-effort-publication/pg-tests",
+  development_root .. "/calendar-26-mvp-state/operator-transition/metadata-preview-NOT-INSTALLABLE",
+  development_root .. "/calendar-26-mvp-state/operator-transition/provider-gate",
+  -- Validation source copies are preserved on disk, but do not belong in Projects.
+  development_root .. "/cal-01a5y-validation/smoke-source",
+  development_root .. "/cal-01a5z-validation/smoke-source",
+  development_root .. "/cal-01a6b-validation/smoke-source",
+  development_root .. "/cal-01a7b-validation/source",
+  -- MIN05 snapshots and compile-only copies are task artifacts.
+  development_root .. "/min05-39-state/snapshot-mode/snapshots",
+  development_root .. "/min05-39-state/min05-final/compile-only-final",
+  development_root .. "/min05-39-state/min05-final-r2/compile-v5",
+  development_root .. "/min05-39-state/min05-final/compile-only",
+}
+local ignored_project_paths = {}
+for _, path in ipairs(ignored_project_path_list) do
+  ignored_project_paths[vim.fs.normalize(path)] = true
+end
+
+local function is_generated_root(name, parent)
+  -- Context matters: a user's unrelated project named inputs, temporal-* or
+  -- workspace-source must remain discoverable outside these evidence trees.
+  if name == "projects" and parent == development_root .. "/.cdo-live-freeze-canary-20261001-a74e" then
+    return true
+  end
+  if name == "evidence" and vim.fs.dirname(parent) == development_root and basename(parent):match("^%.cdo%-live%-freeze%-canary%-") then
+    return true
+  end
+  if parent ~= development_root then return false end
+  return generated_development_roots[name]
+    or name:match("^%.cdo%-sandbox%-certification%-") ~= nil
+    or name:match("^%.cdo%-sandbox%-hardening%-") ~= nil
+end
+
 local function is_ignored_directory(name, parent)
-  if ignored_directories[name] then return true end
+  -- Operator metadata uses package.json, but is not a development project.
+  -- Exclude only this exact non-Git directory; preserve saved sessions/files.
+  local candidate = path_join(parent, name)
+  local normalized_candidate = normalize_path(candidate)
+  if normalized_candidate and ignored_project_paths[normalized_candidate] then return true end
+  if candidate == development_root .. "/.operator-state/learning-workspace-local/helper-package/manifests"
+    and not path_stat(path_join(candidate, ".git")) then
+    return true
+  end
+  if ignored_directories[name] or is_generated_root(name, parent) then return true end
   return parent == catalog_root and ignored_volume_directories[name] or false
 end
 
-local function scan_projects()
+local function workspace_roots()
+  -- Prefer the canonical development workspace, while retaining existing and
+  -- future sibling user workspaces (e.g. hermes-control-plane and trading).
+  -- Volume-management stores are rejected before they enter the BFS queue.
   local roots = {}
-  local queue = { { path = catalog_root, depth = 0 } }
+  if is_directory(development_root) then table.insert(roots, development_root) end
+  local handle = vim.uv.fs_scandir(catalog_root)
+  if handle then
+    while true do
+      local name, kind = vim.uv.fs_scandir_next(handle)
+      if not name then break end
+      if kind == "directory" and name ~= "Developments" and not is_ignored_directory(name, catalog_root) then
+        table.insert(roots, path_join(catalog_root, name))
+      end
+    end
+  end
+  table.sort(roots)
+  return roots
+end
+
+local function scan_projects()
+  local roots, queue = {}, {}
+  for _, path in ipairs(workspace_roots()) do table.insert(queue, { path = path, depth = 1 }) end
   local head, scanned = 1, 0
 
   while head <= #queue and scanned < scan_max_directories do
