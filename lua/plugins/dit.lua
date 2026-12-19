@@ -12,14 +12,11 @@ return {
     dir = dir,
     lazy = false,
     main = "lw_infra",
-    config = function(_, opts)
-      require("lw_infra").setup(opts)
-      require("dit_terminal").setup(opts.codex_prefix)
-    end,
     opts = {
       lw_path = lw,
       project_roots = { vim.env.LEARNING_INFRA_ROOT or "/Volumes/ZX10/Developments/learning-platform-infrastructure" },
       mappings = true,
+      terminal = { height = 0.4, step = 3 },
       codex_prefix = "k",
       main_authority_file = vim.env.DIT_MAIN_AUTHORITY_FILE,
       main_authority_sha256 = vim.env.DIT_MAIN_AUTHORITY_SHA256,
