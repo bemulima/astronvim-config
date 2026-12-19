@@ -1,19 +1,15 @@
--- Only load the managed release reported by the pinned DIT launcher.
-local prefix = vim.fn.expand("~/.local/dit")
-local lw = prefix .. "/bin/lw"
-if vim.fn.executable(lw) ~= 1 then return {} end
-local result = vim.system({ lw, "install", "status", "--prefix", prefix, "--json" }, { text = true }):wait(5000)
-local ok, status = pcall(vim.json.decode, result.stdout or "")
-if result.code ~= 0 or not ok or type(status) ~= "table" or status.status ~= "PASS"
-    or type(status.nvim_dir) ~= "string" or not vim.startswith(status.nvim_dir, prefix .. "/releases/") then
-  vim.schedule(function() vim.notify("DIT unavailable: run make dit-check in Infrastructure", vim.log.levels.WARN) end)
+-- Local checkout by default. Override with CODECHUMAN_INFRA_NVIM_DIR on other machines.
+local dir = vim.env.CODECHUMAN_INFRA_NVIM_DIR or "/Volumes/ZX10/Developments/codechuman-infra.nvim"
+local lw = vim.fn.expand("~/.local/dit/bin/lw")
+if vim.fn.isdirectory(dir) ~= 1 then
+  vim.schedule(function() vim.notify("Missing codechuman-infra.nvim checkout: " .. dir, vim.log.levels.WARN) end)
   return {}
 end
 
 return {
   {
-    name = "lw-infra.nvim",
-    dir = status.nvim_dir,
+    name = "codechuman-infra.nvim",
+    dir = dir,
     lazy = false,
     main = "lw_infra",
     config = function(_, opts)
