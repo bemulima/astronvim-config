@@ -18,6 +18,7 @@ return {
     end,
     opts = {
       lw_path = lw,
+      project_roots = { vim.env.LEARNING_INFRA_ROOT or "/Volumes/ZX10/Developments/learning-platform-infrastructure" },
       mappings = true,
       codex_prefix = "k",
       main_authority_file = vim.env.DIT_MAIN_AUTHORITY_FILE,
